@@ -22,6 +22,7 @@ from .sampler import take_sample
 from .schemas import (
     DiagnosisRequest,
     HealthView,
+    RoundView,
     SessionListItem,
     SessionView,
 )
@@ -53,6 +54,16 @@ API_DESCRIPTION = """
    - `retest_required`：两次采样在进程身份、所属组或任一级组的身份
      （cgroup 目录 inode）/配额上对不上，请按 `report.mismatches` 提示重测。
 
+### 同轮合并（同时诊断多个容器时）
+
+同时发起多个诊断时，各会话从**首采完成**起算等满自己的间隔才到点；
+到点相近（差距不超过 `SAMPLE_BATCH_MAX_EXTRA_WAIT`，默认 2s）的会话会合在
+**同一轮**做第二次采样：轮内共同祖先的 `cpu.stat` **只读一次**（须等使用
+这份读数的会话全都到点后才读），每个会话仍各自核对进程身份、组路径、
+各级组身份与配额，并按自己的首采计算限流增量与实际间隔。已取消的会话
+保持取消，不影响同轮其余诊断。`GET /api/rounds` 可查看每轮的成员、
+共享级与 `cpu.stat` 实际读取次数。
+
 ### 口径说明
 
 - 每一级的 `throttle_count` 是窗口内 `nr_throttled` 的差值（被限流的周期数）。
@@ -66,7 +77,7 @@ API_DESCRIPTION = """
 
 ```bash
 docker compose up --build -d cgroup-doctor
-# 样例演示（仅祖先组限流 + 同名组重建）：
+# 样例演示（仅祖先组限流 + 同名组重建 + 多容器同轮合并）：
 docker compose --profile demo run --rm demo-lab
 ```
 """
@@ -206,6 +217,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail={"code": "session_not_found", "message": f"会话 {session_id} 不存在"},
             )
         return session.to_view()
+
+    @app.get(
+        "/api/rounds",
+        response_model=list[RoundView],
+        tags=["诊断会话"],
+        summary="列出最近的第二次采样轮次（同轮合并的观测：成员、共享祖先、cpu.stat 实读次数）",
+    )
+    async def list_rounds() -> list[RoundView]:
+        return [
+            RoundView(
+                round_id=r.round_id,
+                started_at=r.started_at,
+                member_session_ids=r.member_session_ids,
+                skipped_session_ids=r.skipped_session_ids,
+                shared_level_paths=r.shared_level_paths,
+                cpu_stat_reads=r.cpu_stat_reads,
+                cpu_stat_local_reads=r.cpu_stat_local_reads,
+                cpu_max_reads=r.cpu_max_reads,
+                identity_reads=r.identity_reads,
+                duration_seconds=r.duration_seconds,
+                outcomes=r.outcomes,
+            )
+            for r in manager.list_rounds()
+        ]
 
     @app.post(
         "/api/diagnostics/{session_id}/cancel",

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass, field
 
 # include/uapi/linux/magic.h: CGROUP2_SUPER_MAGIC（仅作文档参考；
@@ -35,6 +36,46 @@ CPU_STAT_KEYS = (
 
 class CgroupError(Exception):
     """cgroup 探测相关错误的基类。"""
+
+
+class ReadStats:
+    """一轮采样中对 cgroup 文件系统**实际读取次数**的计数器。
+
+    同轮合并的价值就靠它来证实：被 N 个会话共享的祖先级，``cpu.stat``
+    在一轮里只应被真实 open 一次。文件读取发生在线程池，故计数加锁。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.cpu_stat_reads = 0
+        self.cpu_stat_local_reads = 0
+        self.cpu_max_reads = 0
+        self.identity_reads = 0
+
+    def _bump(self, field_name: str) -> None:
+        with self._lock:
+            setattr(self, field_name, getattr(self, field_name) + 1)
+
+    def count_cpu_stat(self) -> None:
+        self._bump("cpu_stat_reads")
+
+    def count_cpu_stat_local(self) -> None:
+        self._bump("cpu_stat_local_reads")
+
+    def count_cpu_max(self) -> None:
+        self._bump("cpu_max_reads")
+
+    def count_identity(self) -> None:
+        self._bump("identity_reads")
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "cpu_stat_reads": self.cpu_stat_reads,
+                "cpu_stat_local_reads": self.cpu_stat_local_reads,
+                "cpu_max_reads": self.cpu_max_reads,
+                "identity_reads": self.identity_reads,
+            }
 
 
 @dataclass(frozen=True)
@@ -218,17 +259,25 @@ def parse_cpu_stat(raw: str | None) -> CpuStat:
     return CpuStat(values=values, available=bool(values))
 
 
-def read_identity(cg_root: str, cg_path: str) -> CgroupIdentity:
+def read_identity(cg_root: str, cg_path: str, stats: ReadStats | None = None) -> CgroupIdentity:
     path = normalize_cg_path(cg_path)
+    if stats is not None:
+        stats.count_identity()
     st = os.stat(cgroup_dir_abs(cg_root, path))
     return CgroupIdentity(path=path, dev=st.st_dev, ino=st.st_ino)
 
 
-def sample_level(cg_root: str, cg_path: str) -> LevelSample:
-    """采样链上一级：身份 + 配额 + cpu.stat（含可选的 cpu.stat.local）。"""
+def sample_level(
+    cg_root: str, cg_path: str, stats: ReadStats | None = None
+) -> LevelSample:
+    """采样链上一级：身份 + 配额 + cpu.stat（含可选的 cpu.stat.local）。
+
+    ``stats`` 用于统计本轮对 cgroup 文件系统的实际读取次数（验证同轮
+    合并后共享祖先只读一次）。
+    """
     path = normalize_cg_path(cg_path)
     try:
-        identity = read_identity(cg_root, path)
+        identity = read_identity(cg_root, path, stats)
     except OSError as exc:
         return LevelSample(
             path=path,
@@ -240,9 +289,15 @@ def sample_level(cg_root: str, cg_path: str) -> LevelSample:
         )
 
     abs_dir = cgroup_dir_abs(cg_root, path)
+    if stats is not None:
+        stats.count_cpu_max()
     quota = parse_cpu_max(read_text(os.path.join(abs_dir, "cpu.max")))
+    if stats is not None:
+        stats.count_cpu_stat()
     stat = parse_cpu_stat(read_text(os.path.join(abs_dir, "cpu.stat")))
     local_raw = read_text(os.path.join(abs_dir, "cpu.stat.local"))
+    if stats is not None and local_raw is not None:
+        stats.count_cpu_stat_local()
     stat_local = parse_cpu_stat(local_raw) if local_raw is not None else None
     return LevelSample(
         path=path,

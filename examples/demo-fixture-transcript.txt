@@ -1,11 +1,11 @@
-[fixture] 临时根: /tmp/cgdoctor-fixture-tqaks3z8
-[fixture] uvicorn 已就绪: ok roots=/tmp/cgdoctor-fixture-tqaks3z8/cgroup / /tmp/cgdoctor-fixture-tqaks3z8/proc
+[fixture] 临时根: /tmp/cgdoctor-fixture-hu1130g2
+[fixture] uvicorn 已就绪: ok roots=/tmp/cgdoctor-fixture-hu1130g2/cgroup / /tmp/cgdoctor-fixture-hu1130g2/proc
 
 === 场景 1（模拟）：仅祖先组限流 ===
   report: 采样窗口约 1.2s 内，进程 'fake_burn'(宿主 PID 1001) 的 cgroup 链上有 1 级出现 CPU 限流：/cgdoctor-demo-ancestor[祖先组] 新增限流 11 个周期（限流时长 +990000us，配额 100000 100000（约 1.0 核））。 最主要限流级别为 /cgdoctor-demo-ancestor（祖先组）。 进程直接所在组 /cgdoctor-demo-ancestor/worker 自身新增限流为 0，说明限流由祖先组 /cgdoctor-demo-ancestor 的配额触发；祖先计数为整组口径，覆盖其下所有子组与进程（包括本目标进程之外的负载）。
-    /cgdoctor-demo-ancestor/worker ino=29229279 max=max 100000 throttle_delta=0
-    /cgdoctor-demo-ancestor ino=29229138 max=100000 100000 throttle_delta=11
-    / ino=29229132 max=max 100000 throttle_delta=0
+    /cgdoctor-demo-ancestor/worker ino=30153105 max=max 100000 throttle_delta=0
+    /cgdoctor-demo-ancestor ino=30153103 max=100000 100000 throttle_delta=11
+    / ino=30153094 max=max 100000 throttle_delta=0
   [PASS] S1 completed 且无需重测 — status=completed
   [PASS] 叶子组新增限流=0 — got=0
   [PASS] 祖先组新增限流>0 — got=11
@@ -13,10 +13,10 @@
   [PASS] 祖先带整组口径说明
 
 === 场景 2（模拟）：同名组重建 inode 变化 ===
-  [PASS] 样本1 inode 与磁盘一致 — 29229337 vs 29229337
-  [PASS] 同名重建后 inode 改变 — 29229337 -> 29229387
+  [PASS] 样本1 inode 与磁盘一致 — 30153192 vs 30153192
+  [PASS] 同名重建后 inode 改变 — 30153192 -> 30153202
   S1 status=retest_required
-    mismatch group_identity_changed @ /cgdoctor-demo-rebuild/app: 第 0 级（进程所在组）/cgdoctor-demo-rebuild/app 的组身份对不上：(dev=76, ino=29229337) -> (dev=76, ino=29229387)。路径名相同但 inode 不同，说明同名 cgroup 被删除后重建（或被替换）。
+    mismatch group_identity_changed @ /cgdoctor-demo-rebuild/app: 第 0 级（进程所在组）/cgdoctor-demo-rebuild/app 的组身份对不上：(dev=52, ino=30153192) -> (dev=52, ino=30153202)。路径名相同但 inode 不同，说明同名 cgroup 被删除后重建（或被替换）。
   [PASS] S1 提示 retest_required — codes=['group_identity_changed']
   [PASS] 捕获 app 级同名重建身份不一致 — codes=['group_identity_changed']
   [PASS] 进程身份未变（无 process_identity_changed）
@@ -29,8 +29,29 @@
   [PASS] 短会话先完成 — short=completed
   [PASS] 长会话此时仍在等待第二次采样 — long=waiting_second_sample
   [PASS] 长会话最终完成 — long=completed
+
+=== 场景 3（同轮合并）：3 个容器共享祖先组，cpu.stat 全轮只读一次 ===
+  [PASS] 3 个到点相近的会话合在同一轮 — new_rounds=1
+  [PASS] 同轮 3 会话全部 completed — statuses=['completed', 'completed', 'completed']
+  [round] id=fed5061d members=3 shared=['/', '/cgdoctor-demo-batch'] cpu_stat_reads=5 duration=0.0027s wall=1.52s
+  [PASS] 公共祖先 /cgdoctor-demo-batch 与根组为共享级 — shared=['/', '/cgdoctor-demo-batch']
+  [PASS] 公共祖先 cpu.stat 全轮只读一次（2 共享级 + 3 私有叶子 = 5 次，未合并需 12 次） — cpu_stat_reads=5
+  [PASS] 出报告用时合理（单轮 < 1s） — duration=0.0027s
+  [PASS] 每个会话各自算出祖先组限流增量 > 0（共享读数、各自首采基线） — deltas=[14, 14, 14]
+  [PASS] 各会话实际间隔按各自首采计算（互不相同且 >= 各自间隔） — elapsed=[1.506, 1.504, 1.502]
+
+=== 场景 4（错峰）：到点差距超过额外等待上限的会话分属不同轮 ===
+  [PASS] 错峰会话各自完成 — completed/completed
+  [PASS] 先到点的会话完成时，晚到点的仍在等待（未被拖入同一轮） — mid=waiting_second_sample
+  [PASS] 错峰产生 2 轮、每轮 1 个会话（无共享读取） — rounds=[(1, 3), (1, 3)]
+
+=== 场景 5（单会话中断）：轮内取消 1 个会话，其余 2 个同轮完成 ===
+  [PASS] 取消请求立即生效 — http=200 status=cancelled
+  [PASS] 同轮其余 2 个会话 completed — statuses=['completed', 'completed']
+  [PASS] 已取消的会话在轮次执行后仍保持 cancelled — status=cancelled
+  [PASS] 其余 2 个会话合在一轮（2 共享级 + 2 私有叶子 = 4 次实读） — rounds=[(['8e9017aa207e', 'c193e444ccff'], 4)]
   [PASS] 不存在的 PID 返回 404 — http=404
   [PASS] 间隔越界返回 422 — http=422
   [PASS] /openapi.json 可用且含中文标题 — cgroup-doctor · cgroup v2 CPU 限流诊断
 
-[fixture] 结果：20 通过 / 0 失败；临时目录 /tmp/cgdoctor-fixture-tqaks3z8
+[fixture] 结果：34 通过 / 0 失败；临时目录 /tmp/cgdoctor-fixture-hu1130g2

@@ -150,6 +150,9 @@ class SessionView(BaseModel):
     sample2: SampleView | None = None
     report: DiagnosisReport | None = None
     error: str | None = None
+    round_id: str | None = Field(
+        None, description="第二次采样所在的调度轮次 ID（对应 GET /api/rounds）"
+    )
     next_poll_hint: str = Field(
         "请轮询 GET /api/diagnostics/{session_id}，直到 status 变为 completed/retest_required"
     )
@@ -163,6 +166,28 @@ class SessionListItem(BaseModel):
     created_at: str
     retest_required: bool = False
     primary_level: str | None = None
+
+
+class RoundView(BaseModel):
+    """一轮第二次采样的执行记录：同轮合并的观测证据。"""
+
+    round_id: str
+    started_at: str
+    member_session_ids: list[str] = Field(description="组轮时的全部成员会话")
+    skipped_session_ids: list[str] = Field(
+        description="轮次执行前已取消/结束的会话（保持取消，不影响其余成员）"
+    )
+    shared_level_paths: list[str] = Field(
+        description="被 >=2 个会话引用、本轮只读一次的共同祖先级路径"
+    )
+    cpu_stat_reads: int = Field(
+        description="本轮 cpu.stat 实际读取次数（共享祖先只计 1 次）"
+    )
+    cpu_stat_local_reads: int = 0
+    cpu_max_reads: int = 0
+    identity_reads: int = 0
+    duration_seconds: float = Field(description="本轮执行到全部报告生成的用时（秒）")
+    outcomes: dict[str, str] = Field(description="各成员会话的最终状态")
 
 
 class HealthView(BaseModel):

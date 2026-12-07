@@ -106,6 +106,9 @@ class FakeFS:
             max_interval=10.0,
             session_ttl_seconds=60,
             max_sessions=32,
+            # 测试默认给一个很小的额外等待上限，除专门测试合并的用例外，
+            # 各会话到点即执行（行为与未合并一致）。
+            batch_max_extra_wait_seconds=0.05,
         )
         base.update(overrides)
         return Settings(**base)

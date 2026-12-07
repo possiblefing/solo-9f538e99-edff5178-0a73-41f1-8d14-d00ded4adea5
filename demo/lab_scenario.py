@@ -20,6 +20,15 @@
     （inode X -> Y），且进程身份、配额均未变；随后对新组发起 S2 复测，
     得到 completed 且 app 级新增限流 > 0。
 
+场景 3 —— 多容器同轮合并（值班员同时查多个容器）
+    <root>/cgdoctor-demo-batch/           cpu.max = 200000 100000（2 核）
+    <root>/cgdoctor-demo-batch/w1..w3/    cpu.max = max 100000，各跑 2 个忙等 worker
+    对 3 个烧负载进程同时发起诊断（相同间隔、到点相近），并立即取消其中 1 个。
+    预期：其余 2 个会话合在同一轮完成第二次采样，共同祖先
+    /cgdoctor-demo-batch 与根组的 cpu.stat 全轮只读一次（GET /api/rounds
+    可见 cpu_stat_reads = 2 共享级 + 2 私有叶子 = 4，未合并需 6 次）；
+    被取消的会话保持 cancelled；祖先组限流增量 > 0（6 核需求 > 2 核配额）。
+
 退出码 0 表示全部断言通过。
 """
 
@@ -493,6 +502,91 @@ def scenario_rebuild_same_name(base_url: str, lab: CgLab, interval: float) -> Ch
 
 
 # --------------------------------------------------------------------------- #
+# 场景 3：多容器同轮合并
+# --------------------------------------------------------------------------- #
+def scenario_batch_round_merge(base_url: str, lab: CgLab, interval: float) -> Checks:
+    checks = Checks("多容器同轮合并")
+    print("\n=== 场景 3：多容器同轮合并（共同祖先 cpu.stat 全轮只读一次） ===")
+    batch = lab.path(f"{PREFIX}-batch")
+    leaves = {name: os.path.join(batch, name) for name in ("w1", "w2", "w3")}
+
+    lab.mkdir(batch)
+    lab.ensure_cpu_controller(lab.root)
+    lab.ensure_cpu_controller(batch)
+    lab.set_cpu_max(batch, 200_000)  # 2 核，6 个 worker 的需求必然触发限流
+    pids: dict[str, int] = {}
+    for name, leaf in leaves.items():
+        lab.mkdir(leaf)
+        lab.set_cpu_max(leaf, None)
+        burner = lab.start_burner(workers=2, duration=interval + 60, cgroup=leaf)
+        pids[name] = burner.pid
+    time.sleep(2.0)
+    for name, leaf in leaves.items():
+        lab.move_tree(pids[name], leaf)
+    print(f"  [setup] 祖先 {batch} cpu.max=200000 100000（2 核）；"
+          f"3 个叶子各 2 worker，pids={pids}")
+
+    # 同时发起 3 个诊断（相同间隔、到点相近），随后立即取消第 2 个。
+    sids = {
+        name: create_session(base_url, pid, interval, f"demo-batch-{name}")["session_id"]
+        for name, pid in pids.items()
+    }
+    victim = sids["w2"]
+    survivors = [sids["w1"], sids["w3"]]
+    status, cancel_body = http_request("POST", base_url, f"/api/diagnostics/{victim}/cancel")
+    checks.check("轮内取消 1 个会话立即生效",
+                 status == 200 and cancel_body.get("status") == "cancelled",
+                 f"http={status} status={cancel_body.get('status')}")
+
+    finals = [wait_session(base_url, sid, timeout=interval + 30) for sid in survivors]
+    for final in finals:
+        print_report(final)
+    _, victim_after = http_request("GET", base_url, f"/api/diagnostics/{victim}")
+
+    checks.check("同轮其余 2 个会话 completed",
+                 all(f["status"] == "completed" for f in finals),
+                 f"statuses={[f['status'] for f in finals]}")
+    checks.check("已取消的会话保持 cancelled（轮次执行后未复活）",
+                 victim_after.get("status") == "cancelled",
+                 f"status={victim_after.get('status')}")
+
+    status, rounds = http_request("GET", base_url, "/api/rounds")
+    merge_round = next(
+        (r for r in (rounds or []) if set(survivors) <= set(r["member_session_ids"])), None
+    )
+    checks.check("GET /api/rounds 可见合并轮次", status == 200 and merge_round is not None,
+                 f"http={status} rounds={len(rounds or [])}")
+    if merge_round:
+        print(f"  [round] id={merge_round['round_id']} members={merge_round['member_session_ids']} "
+              f"shared={merge_round['shared_level_paths']} "
+              f"cpu_stat_reads={merge_round['cpu_stat_reads']} "
+              f"duration={merge_round['duration_seconds']}s")
+        checks.check("其余 2 个会话合在同一轮（成员恰为 2 个幸存会话）",
+                     sorted(merge_round["member_session_ids"]) == sorted(survivors),
+                     f"members={merge_round['member_session_ids']}")
+        batch_suffix = f"{PREFIX}-batch"
+        shared = merge_round["shared_level_paths"]
+        checks.check("共同祖先与根组为共享级（只读一次）",
+                     any(p.endswith(batch_suffix) for p in shared) and "/" in shared,
+                     f"shared={shared}")
+        checks.check("公共祖先 cpu.stat 全轮只读一次（2 共享级 + 2 私有叶子 = 4 次，未合并需 6 次）",
+                     merge_round["cpu_stat_reads"] == 4,
+                     f"cpu_stat_reads={merge_round['cpu_stat_reads']}")
+
+    anc_views = [level_by_path(f, f"{PREFIX}-batch") for f in finals]
+    checks.check("每个会话各自算出祖先组限流增量 > 0（共享读数、各自首采基线）",
+                 all(v and (v["throttle_count"] or 0) > 0 for v in anc_views),
+                 f"deltas={[v and v['throttle_count'] for v in anc_views]}")
+    elapsed = [f["report"]["elapsed_seconds"] for f in finals if f.get("report")]
+    checks.check("各会话实际间隔按各自首采计算（均 >= 请求间隔）",
+                 len(elapsed) == 2 and all(e >= interval for e in elapsed),
+                 f"elapsed={elapsed}")
+
+    lab.kill_burners()
+    return checks
+
+
+# --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="cgroup-doctor 样例演示")
     parser.add_argument("--base-url",
@@ -504,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     print("=" * 78)
-    print("cgroup-doctor 样例演示：仅祖先组限流 + 同名组重建")
+    print("cgroup-doctor 样例演示：仅祖先组限流 + 同名组重建 + 多容器同轮合并")
     print(f"API={args.base_url}  CGROUP_ROOT={args.root}  interval={args.interval}s")
     print(f"Swagger UI: {args.base_url}/docs")
     print("=" * 78)
@@ -542,6 +636,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         scenario_errors += 1
         print(f"[scenario2][ERROR] {type(exc).__name__}: {exc}")
+    finally:
+        lab.cleanup()
+
+    # 场景 3：多容器同轮合并（共同祖先只读一次 + 轮内取消不影响其余会话）
+    try:
+        all_checks.append(scenario_batch_round_merge(args.base_url, lab, args.interval))
+    except Exception as exc:  # noqa: BLE001
+        scenario_errors += 1
+        print(f"[scenario3][ERROR] {type(exc).__name__}: {exc}")
     finally:
         lab.cleanup()
 

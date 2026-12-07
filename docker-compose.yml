@@ -31,6 +31,9 @@ services:
       SAMPLE_MAX_INTERVAL: "300"
       SESSION_TTL_SECONDS: "1800"
       MAX_SESSIONS: "64"
+      # 同轮合并：到点差距在该上限内的会话合在一轮做第二次采样，
+      # 共同祖先的 cpu.stat 只读一次（须等轮内会话全部到点）。
+      SAMPLE_BATCH_MAX_EXTRA_WAIT: "3"
     volumes:
       # 宿主 cgroup v2 整棵层级只读挂载到 /host/sys/fs/cgroup。
       - /sys/fs/cgroup:/host/sys/fs/cgroup:ro

@@ -30,6 +30,25 @@ def client(fakefs: FakeFS):
         yield test_client
 
 
+@pytest.fixture
+def client_factory(fakefs: FakeFS):
+    """按自定义 settings 覆盖项构造 TestClient 的工厂（同轮合并测试用）。"""
+    clients: list[TestClient] = []
+
+    def _make(**settings_overrides) -> TestClient:
+        app = create_app(fakefs.settings(**settings_overrides))
+        test_client = TestClient(app)
+        test_client.__enter__()  # 启动 lifespan（与 client 夹具一致）
+        test_client.app = app  # type: ignore[attr-defined]
+        clients.append(test_client)
+        return test_client
+
+    yield _make
+
+    for test_client in clients:
+        test_client.__exit__(None, None, None)
+
+
 def wait_session(client: TestClient, sid: str, timeout: float = 10.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

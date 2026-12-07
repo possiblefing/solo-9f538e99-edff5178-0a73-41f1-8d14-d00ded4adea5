@@ -1,8 +1,9 @@
-"""诊断会话管理：每个会话独立完成“采样 1 -> 等待间隔 -> 采样 2 -> 比对”。
+"""诊断会话管理：采样 1 -> 登记到点时刻 -> 调度器同轮合并采样 2 -> 比对。
 
-会话之间互不阻塞：第二次采样由独立 asyncio 任务驱动，文件读取放到
-线程池（``asyncio.to_thread``），因此等待某个会话的第二次采样期间，
-事件循环仍可立即接受并发起其他诊断。
+会话之间互不阻塞：第二次采样由 :class:`app.scheduler.RoundScheduler` 统一
+驱动——到点相近的会话合在一轮，共同祖先的 ``cpu.stat`` 只读一次；文件
+读取放到线程池（``asyncio.to_thread``），等待期间事件循环仍可立即接受
+并发起其他诊断。
 """
 
 from __future__ import annotations
@@ -15,9 +16,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .config import Settings
-from .engine import evaluate, report_second_sample_failed, sample_to_view
-from .procfs import CgroupV2PathMissingError, ProcessNotFoundError
+from .engine import sample_to_view
 from .sampler import Sample, take_sample
+from .scheduler import RoundScheduler
 from .schemas import DiagnosisReport, SessionView
 
 logger = logging.getLogger("cgroup_doctor")
@@ -47,8 +48,14 @@ class Session:
     report: DiagnosisReport | None = None
     status: str = WAITING
     error: str | None = None
-    task: asyncio.Task | None = None
     created_monotonic: float = field(default_factory=time.monotonic)
+    # 到点时刻：首采完成 + 自己的采样间隔（调度器据此组轮）。
+    due_monotonic: float = 0.0
+    round_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.due_monotonic == 0.0:
+            self.due_monotonic = self.sample1.monotonic + self.interval
 
     def to_view(self) -> SessionView:
         return SessionView(
@@ -62,6 +69,7 @@ class Session:
             sample2=sample_to_view(self.sample2) if self.sample2 else None,
             report=self.report,
             error=self.error,
+            round_id=self.round_id,
         )
 
 
@@ -69,7 +77,7 @@ class SessionManager:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._sessions: dict[str, Session] = {}
-        self._tasks: set[asyncio.Task] = set()
+        self.scheduler = RoundScheduler(settings)
 
     def _prune_locked(self) -> None:
         """删除超过 TTL 的已结束会话，避免内存无限增长。"""
@@ -79,8 +87,6 @@ class SessionManager:
             sid
             for sid, sess in self._sessions.items()
             if sess.status in TERMINAL_STATUSES
-            and sess.task is not None
-            and sess.task.done()
             and now - sess.created_monotonic > ttl
         ]
         for sid in expired:
@@ -105,10 +111,9 @@ class SessionManager:
             sample1=sample1,
         )
         self._sessions[session.session_id] = session
-        task = asyncio.create_task(self._run_second_sample(session))
-        session.task = task
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        # 登记到调度器：从首采完成起算等满 interval 到点，与到点相近的
+        # 其他会话合在一轮做第二次采样。
+        self.scheduler.register(session)
         logger.info(
             "session %s created pid=%s interval=%.1fs chain=%s",
             session.session_id,
@@ -118,38 +123,6 @@ class SessionManager:
         )
         return session
 
-    async def _run_second_sample(self, session: Session) -> None:
-        try:
-            await asyncio.sleep(session.interval)
-            try:
-                sample2 = await asyncio.to_thread(take_sample, self.settings, session.pid)
-            except (ProcessNotFoundError, CgroupV2PathMissingError) as exc:
-                logger.warning("session %s second sample failed: %s", session.session_id, exc)
-                session.status = RETEST
-                session.report = report_second_sample_failed(
-                    session.sample1, session.interval, str(exc)
-                )
-                return
-
-            session.sample2 = sample2
-            report = evaluate(session.sample1, sample2, session.interval)
-            session.report = report
-            session.status = RETEST if report.retest_required else COMPLETED
-            logger.info(
-                "session %s finished status=%s primary=%s",
-                session.session_id,
-                session.status,
-                report.primary_level,
-            )
-        except asyncio.CancelledError:
-            session.status = CANCELLED
-            logger.info("session %s cancelled", session.session_id)
-            raise
-        except Exception as exc:  # noqa: BLE001 - 任何意外都要落到会话状态而非拖垮进程
-            logger.exception("session %s crashed", session.session_id)
-            session.status = FAILED
-            session.error = f"{type(exc).__name__}: {exc}"
-
     def get(self, session_id: str) -> Session | None:
         return self._sessions.get(session_id)
 
@@ -157,20 +130,19 @@ class SessionManager:
         self._prune_locked()
         return sorted(self._sessions.values(), key=lambda s: s.created_at, reverse=True)
 
+    def list_rounds(self):
+        """最近的第二次采样轮次记录（新的在前），供 /api/rounds 输出。"""
+        return self.scheduler.list_rounds()
+
     async def cancel(self, session_id: str) -> Session | None:
         session = self._sessions.get(session_id)
         if session is None:
             return None
         if session.status == WAITING:
-            session.status = CANCELLED  # 立即反映取消请求，任务的 CancelledError 处理会保持该状态
+            session.status = CANCELLED  # 已取消的会话保持取消，同轮其余诊断继续
             session.error = "用户取消"
-            if session.task is not None:
-                session.task.cancel()
+            self.scheduler.unregister(session_id)
         return session
 
     async def aclose(self) -> None:
-        for task in list(self._tasks):
-            task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
-        self._tasks.clear()
+        await self.scheduler.aclose()

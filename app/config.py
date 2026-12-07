@@ -50,6 +50,9 @@ class Settings:
     max_interval: float = 300.0
     session_ttl_seconds: int = 1800
     max_sessions: int = 64
+    # 同轮合并：到点相近（差距不超过该值）的会话合在一轮做第二次采样，
+    # 共同祖先的 cpu.stat 只读一次。会话的最大额外等待即为此值；0 表示不合并。
+    batch_max_extra_wait_seconds: float = 2.0
 
     def validate_interval(self, interval: float) -> float:
         if not isinstance(interval, (int, float)) or interval != interval:  # NaN 检查
@@ -69,4 +72,5 @@ def load_settings() -> Settings:
         max_interval=_float_env("SAMPLE_MAX_INTERVAL", 300.0),
         session_ttl_seconds=_int_env("SESSION_TTL_SECONDS", 1800),
         max_sessions=_int_env("MAX_SESSIONS", 64),
+        batch_max_extra_wait_seconds=_float_env("SAMPLE_BATCH_MAX_EXTRA_WAIT", 2.0),
     )

@@ -195,6 +195,8 @@ def main() -> int:
         "PROC_ROOT": str(proc_root),
         "SAMPLE_MIN_INTERVAL": "0.2",
         "SAMPLE_MAX_INTERVAL": "60",
+        # 同轮合并的额外等待上限：覆盖创建多个会话的 HTTP 往返时间差即可。
+        "SAMPLE_BATCH_MAX_EXTRA_WAIT": "0.8",
     })
     server = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app",
@@ -299,6 +301,114 @@ def main() -> int:
                 f"long={long_mid['status']}")
         f_long = wait_session(base, long_s["session_id"], 10)
         r.check("长会话最终完成", f_long["status"] == "completed", f"long={f_long['status']}")
+
+        # ---------------- 场景 3：同轮合并，公共祖先只读一次 ----------------
+        print("\n=== 场景 3（同轮合并）：3 个容器共享祖先组，cpu.stat 全轮只读一次 ===")
+        batch = cg_root / "cgdoctor-demo-batch"
+        write_cpu_max(batch, "100000 100000")
+        kernel_batch = FakeKernel(batch, throttle=True)
+        leaf_kernels: list[FakeKernel] = []
+        batch_pids = {}
+        for i, name in enumerate(("w1", "w2", "w3")):
+            leaf_dir = batch / name
+            write_cpu_max(leaf_dir, "max 100000")
+            leaf_kernels.append(FakeKernel(leaf_dir, throttle=False))  # 叶子只推进 periods
+            pid = 3001 + i
+            write_fake_proc(proc_root, pid, f"/cgdoctor-demo-batch/{name}", 2000 + i, f"fake_{name}")
+            batch_pids[name] = pid
+
+        rounds_before = request("GET", base, "/api/rounds")[1]
+        t_batch = time.monotonic()
+        batch_sids = [
+            create(base, batch_pids[name], 1.5, f"batch-{name}")["session_id"]
+            for name in ("w1", "w2", "w3")
+        ]
+        batch_finals = [wait_session(base, sid, 20) for sid in batch_sids]
+        batch_wall = time.monotonic() - t_batch
+        rounds_after = request("GET", base, "/api/rounds")[1]
+        new_rounds = [rd for rd in rounds_after if rd not in rounds_before]
+        merge_round = next(
+            (rd for rd in new_rounds if set(batch_sids) <= set(rd["member_session_ids"])), None
+        )
+        r.check("3 个到点相近的会话合在同一轮",
+                merge_round is not None and len(new_rounds) == 1,
+                f"new_rounds={len(new_rounds)}")
+        r.check("同轮 3 会话全部 completed",
+                all(f["status"] == "completed" for f in batch_finals),
+                f"statuses={[f['status'] for f in batch_finals]}")
+        if merge_round:
+            print(f"  [round] id={merge_round['round_id']} members={len(merge_round['member_session_ids'])} "
+                  f"shared={merge_round['shared_level_paths']} "
+                  f"cpu_stat_reads={merge_round['cpu_stat_reads']} "
+                  f"duration={merge_round['duration_seconds']}s wall={batch_wall:.2f}s")
+            r.check("公共祖先 /cgdoctor-demo-batch 与根组为共享级",
+                    merge_round["shared_level_paths"] == ["/", "/cgdoctor-demo-batch"],
+                    f"shared={merge_round['shared_level_paths']}")
+            r.check("公共祖先 cpu.stat 全轮只读一次（2 共享级 + 3 私有叶子 = 5 次，未合并需 12 次）",
+                    merge_round["cpu_stat_reads"] == 5,
+                    f"cpu_stat_reads={merge_round['cpu_stat_reads']}")
+            r.check("出报告用时合理（单轮 < 1s）",
+                    0 < merge_round["duration_seconds"] < 1.0,
+                    f"duration={merge_round['duration_seconds']}s")
+        anc_views = [level(f, "cgdoctor-demo-batch") for f in batch_finals]
+        r.check("每个会话各自算出祖先组限流增量 > 0（共享读数、各自首采基线）",
+                all(v and (v["throttle_count"] or 0) > 0 for v in anc_views),
+                f"deltas={[v and v['throttle_count'] for v in anc_views]}")
+        elapsed = [f["report"]["elapsed_seconds"] for f in batch_finals]
+        r.check("各会话实际间隔按各自首采计算（互不相同且 >= 各自间隔）",
+                all(e >= 1.4 for e in elapsed) and len({round(e, 2) for e in elapsed}) > 1,
+                f"elapsed={elapsed}")
+
+        # ---------------- 场景 4：错峰不合轮 ----------------
+        print("\n=== 场景 4（错峰）：到点差距超过额外等待上限的会话分属不同轮 ===")
+        rounds_before = request("GET", base, "/api/rounds")[1]
+        s_stag1 = create(base, batch_pids["w1"], 1.0, "staggered-early")
+        s_stag2 = create(base, batch_pids["w2"], 2.6, "staggered-late")  # 到点差 1.6s > 0.8s
+        f_stag1 = wait_session(base, s_stag1["session_id"], 15)
+        _, mid_stag2 = request("GET", base, f"/api/diagnostics/{s_stag2['session_id']}")
+        f_stag2 = wait_session(base, s_stag2["session_id"], 15)
+        rounds_after = request("GET", base, "/api/rounds")[1]
+        stag_rounds = [rd for rd in rounds_after if rd not in rounds_before]
+        r.check("错峰会话各自完成", f_stag1["status"] == "completed"
+                and f_stag2["status"] == "completed",
+                f"{f_stag1['status']}/{f_stag2['status']}")
+        r.check("先到点的会话完成时，晚到点的仍在等待（未被拖入同一轮）",
+                mid_stag2["status"] == "waiting_second_sample",
+                f"mid={mid_stag2['status']}")
+        r.check("错峰产生 2 轮、每轮 1 个会话（无共享读取）",
+                len(stag_rounds) == 2
+                and all(len(rd["member_session_ids"]) == 1 for rd in stag_rounds)
+                and all(rd["shared_level_paths"] == [] for rd in stag_rounds),
+                f"rounds={[(len(rd['member_session_ids']), rd['cpu_stat_reads']) for rd in stag_rounds]}")
+
+        # ---------------- 场景 5：轮内取消一个会话，其余照常完成 ----------------
+        print("\n=== 场景 5（单会话中断）：轮内取消 1 个会话，其余 2 个同轮完成 ===")
+        rounds_before = request("GET", base, "/api/rounds")[1]
+        cancel_sids = [
+            create(base, batch_pids[name], 1.5, f"cancel-{name}")["session_id"]
+            for name in ("w1", "w2", "w3")
+        ]
+        victim, survivors = cancel_sids[1], [cancel_sids[0], cancel_sids[2]]
+        status, cancel_body = request("POST", base, f"/api/diagnostics/{victim}/cancel")
+        r.check("取消请求立即生效", status == 200 and cancel_body["status"] == "cancelled",
+                f"http={status} status={cancel_body.get('status')}")
+        surv_finals = [wait_session(base, sid, 20) for sid in survivors]
+        _, victim_after = request("GET", base, f"/api/diagnostics/{victim}")
+        rounds_after = request("GET", base, "/api/rounds")[1]
+        cancel_rounds = [rd for rd in rounds_after if rd not in rounds_before]
+        r.check("同轮其余 2 个会话 completed",
+                all(f["status"] == "completed" for f in surv_finals),
+                f"statuses={[f['status'] for f in surv_finals]}")
+        r.check("已取消的会话在轮次执行后仍保持 cancelled",
+                victim_after["status"] == "cancelled", f"status={victim_after['status']}")
+        r.check("其余 2 个会话合在一轮（2 共享级 + 2 私有叶子 = 4 次实读）",
+                len(cancel_rounds) == 1
+                and sorted(cancel_rounds[0]["member_session_ids"]) == sorted(survivors)
+                and cancel_rounds[0]["cpu_stat_reads"] == 4,
+                f"rounds={[(sorted(rd['member_session_ids']), rd['cpu_stat_reads']) for rd in cancel_rounds]}")
+        kernel_batch.stop()
+        for leaf_kernel in leaf_kernels:
+            leaf_kernel.stop()
 
         # 错误路径
         status, body = request("POST", base, "/api/diagnostics",
