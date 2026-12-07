@@ -1,0 +1,36 @@
+[fixture] 临时根: /tmp/cgdoctor-fixture-tqaks3z8
+[fixture] uvicorn 已就绪: ok roots=/tmp/cgdoctor-fixture-tqaks3z8/cgroup / /tmp/cgdoctor-fixture-tqaks3z8/proc
+
+=== 场景 1（模拟）：仅祖先组限流 ===
+  report: 采样窗口约 1.2s 内，进程 'fake_burn'(宿主 PID 1001) 的 cgroup 链上有 1 级出现 CPU 限流：/cgdoctor-demo-ancestor[祖先组] 新增限流 11 个周期（限流时长 +990000us，配额 100000 100000（约 1.0 核））。 最主要限流级别为 /cgdoctor-demo-ancestor（祖先组）。 进程直接所在组 /cgdoctor-demo-ancestor/worker 自身新增限流为 0，说明限流由祖先组 /cgdoctor-demo-ancestor 的配额触发；祖先计数为整组口径，覆盖其下所有子组与进程（包括本目标进程之外的负载）。
+    /cgdoctor-demo-ancestor/worker ino=29229279 max=max 100000 throttle_delta=0
+    /cgdoctor-demo-ancestor ino=29229138 max=100000 100000 throttle_delta=11
+    / ino=29229132 max=max 100000 throttle_delta=0
+  [PASS] S1 completed 且无需重测 — status=completed
+  [PASS] 叶子组新增限流=0 — got=0
+  [PASS] 祖先组新增限流>0 — got=11
+  [PASS] 主限流级为祖先
+  [PASS] 祖先带整组口径说明
+
+=== 场景 2（模拟）：同名组重建 inode 变化 ===
+  [PASS] 样本1 inode 与磁盘一致 — 29229337 vs 29229337
+  [PASS] 同名重建后 inode 改变 — 29229337 -> 29229387
+  S1 status=retest_required
+    mismatch group_identity_changed @ /cgdoctor-demo-rebuild/app: 第 0 级（进程所在组）/cgdoctor-demo-rebuild/app 的组身份对不上：(dev=76, ino=29229337) -> (dev=76, ino=29229387)。路径名相同但 inode 不同，说明同名 cgroup 被删除后重建（或被替换）。
+  [PASS] S1 提示 retest_required — codes=['group_identity_changed']
+  [PASS] 捕获 app 级同名重建身份不一致 — codes=['group_identity_changed']
+  [PASS] 进程身份未变（无 process_identity_changed）
+  [PASS] 配额未变（无 quota_changed）
+  [PASS] S2 复测 completed — status=completed
+  [PASS] 复测报告 inode 为新 inode
+  [PASS] 复测窗口 app 限流>0 — got=10
+
+=== 并发验证：长会话等待期间发起其他诊断 ===
+  [PASS] 短会话先完成 — short=completed
+  [PASS] 长会话此时仍在等待第二次采样 — long=waiting_second_sample
+  [PASS] 长会话最终完成 — long=completed
+  [PASS] 不存在的 PID 返回 404 — http=404
+  [PASS] 间隔越界返回 422 — http=422
+  [PASS] /openapi.json 可用且含中文标题 — cgroup-doctor · cgroup v2 CPU 限流诊断
+
+[fixture] 结果：20 通过 / 0 失败；临时目录 /tmp/cgdoctor-fixture-tqaks3z8

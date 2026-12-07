@@ -1,0 +1,162 @@
+{
+  "session_id": "45a6c11ae0ae",
+  "status": "completed",
+  "pid": 444,
+  "note": "real-sampling-check",
+  "interval_seconds": 8.0,
+  "created_at": "2026-12-06T09:16:51+00:00",
+  "sample1": {
+    "captured_at": "2026-12-06T09:16:51+00:00",
+    "monotonic": 207189.671586903,
+    "pid": 444,
+    "process": {
+      "pid": 444,
+      "starttime_ticks": 20718765,
+      "comm": "python3",
+      "exe": "/usr/bin/python3.11",
+      "cmdline": "/usr/bin/python3 /workspace/demo/burn_cpu.py --workers 6 --duration 40.0"
+    },
+    "cgroup_path": "/",
+    "levels": [
+      {
+        "path": "/",
+        "dev": 31,
+        "ino": 787110,
+        "quota": {
+          "raw": "200000 100000",
+          "available": true,
+          "unlimited": false,
+          "quota_us": 200000,
+          "period_us": 100000,
+          "effective_cpus": 2.0
+        },
+        "counters": {
+          "usage_usec": 65305974,
+          "user_usec": 56306742,
+          "system_usec": 8999232,
+          "nr_periods": 11721,
+          "nr_throttled": 84,
+          "throttled_usec": 26498113,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "counters_local": {
+          "throttled_usec": 26498113
+        },
+        "error": null
+      }
+    ]
+  },
+  "sample2": {
+    "captured_at": "2026-12-06T09:16:59+00:00",
+    "monotonic": 207197.673172118,
+    "pid": 444,
+    "process": {
+      "pid": 444,
+      "starttime_ticks": 20718765,
+      "comm": "python3",
+      "exe": "/usr/bin/python3.11",
+      "cmdline": "/usr/bin/python3 /workspace/demo/burn_cpu.py --workers 6 --duration 40.0"
+    },
+    "cgroup_path": "/",
+    "levels": [
+      {
+        "path": "/",
+        "dev": 31,
+        "ino": 787110,
+        "quota": {
+          "raw": "200000 100000",
+          "available": true,
+          "unlimited": false,
+          "quota_us": 200000,
+          "period_us": 100000,
+          "effective_cpus": 2.0
+        },
+        "counters": {
+          "usage_usec": 81315363,
+          "user_usec": 72316030,
+          "system_usec": 8999332,
+          "nr_periods": 11801,
+          "nr_throttled": 164,
+          "throttled_usec": 58665086,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "counters_local": {
+          "throttled_usec": 58665086
+        },
+        "error": null
+      }
+    ]
+  },
+  "report": {
+    "status": "ok",
+    "retest_required": false,
+    "requested_interval_seconds": 8.0,
+    "elapsed_seconds": 8.002,
+    "mismatches": [],
+    "levels": [
+      {
+        "depth": 0,
+        "role": "process_group",
+        "path": "/",
+        "dev": 31,
+        "ino": 787110,
+        "identity_available": true,
+        "quota": {
+          "raw": "200000 100000",
+          "available": true,
+          "unlimited": false,
+          "quota_us": 200000,
+          "period_us": 100000,
+          "effective_cpus": 2.0
+        },
+        "counters_first": {
+          "usage_usec": 65305974,
+          "user_usec": 56306742,
+          "system_usec": 8999232,
+          "nr_periods": 11721,
+          "nr_throttled": 84,
+          "throttled_usec": 26498113,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "counters_second": {
+          "usage_usec": 81315363,
+          "user_usec": 72316030,
+          "system_usec": 8999332,
+          "nr_periods": 11801,
+          "nr_throttled": 164,
+          "throttled_usec": 58665086,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "delta": {
+          "usage_usec": 16009389,
+          "user_usec": 16009288,
+          "system_usec": 100,
+          "nr_periods": 80,
+          "nr_throttled": 80,
+          "throttled_usec": 32166973,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "throttle_count": 80,
+        "throttled_period_ratio": 1.0,
+        "throttled_in_window": true,
+        "count_scope": "cgroup_whole_group",
+        "accounting_note": "进程直接所属组（叶子级）；其 cpu.stat 同样覆盖该组内全部线程/进程，若组内还有其他负载，计数也包含它们。",
+        "sample_error": null
+      }
+    ],
+    "throttled_levels": [
+      "/"
+    ],
+    "primary_level": "/",
+    "summary": "采样窗口约 8.0s 内，进程 'python3'(宿主 PID 444) 的 cgroup 链上有 1 级出现 CPU 限流：/[进程所在组] 新增限流 80 个周期（限流时长 +32166973us，配额 200000 100000（约 2.0 核））。 最主要限流级别为 /（进程所在组）。",
+    "advice": "处置建议：检查 / 这一级的 cpu.max（Docker/K8s 中对应容器或上层 slice/pod 的 CPU limit），按业务容量放宽配额或消除同组内争抢负载；调整后请用新会话复测确认 nr_throttled 不再增长。注意：若限流发生在祖先组，仅调整目标容器自身的 limit 可能无效。",
+    "counting_note": "cgroup v2 的 cpu.stat 由内核按 cgroup 层级递归维护：该级 nr_throttled、throttled_usec 等计数是**整个组**（本组内全部进程以及所有子组）在窗口内的合计，不是只统计目标 PID。尤其是祖先组上的限流计数，必须按“整组口径”理解——它说明该祖先配额约束了其下整棵子树。"
+  },
+  "error": null,
+  "next_poll_hint": "请轮询 GET /api/diagnostics/{session_id}，直到 status 变为 completed/retest_required"
+}

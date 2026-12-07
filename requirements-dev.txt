@@ -1,0 +1,4 @@
+# Test / local self-test dependencies
+-r requirements.txt
+httpx>=0.27
+pytest>=8.0

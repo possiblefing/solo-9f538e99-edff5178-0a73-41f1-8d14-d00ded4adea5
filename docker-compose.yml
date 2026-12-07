@@ -1,0 +1,86 @@
+# cgroup-doctor 部署与样例演示。
+#
+# 启动诊断服务：
+#   docker compose up --build -d cgroup-doctor
+#   浏览器打开 http://localhost:8000/docs
+#
+# 运行两个样例演示（仅祖先组限流 / 同名组重建）：
+#   docker compose --profile demo run --rm demo-lab
+#
+# 要求：宿主机使用 cgroup v2（`stat -fc %T /sys/fs/cgroup` 输出 cgroup2fs），
+# 且 Docker 支持 compose 的 cgroupns 选项（Docker Engine 20.10+ / Compose v2）。
+
+name: cgroup-doctor
+
+services:
+  cgroup-doctor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cgroup-doctor:latest
+    container_name: cgroup-doctor-api
+    ports:
+      - "8000:8000"
+    # 以宿主 cgroup 命名空间视角读取 /host/proc/<pid>/cgroup 的真实宿主路径。
+    cgroupns: host
+    environment:
+      # 容器内通过只读绑定挂载访问宿主 cgroup v2 根与宿主 proc。
+      CGROUP_ROOT: /host/sys/fs/cgroup
+      PROC_ROOT: /host/proc
+      SAMPLE_MIN_INTERVAL: "1"
+      SAMPLE_MAX_INTERVAL: "300"
+      SESSION_TTL_SECONDS: "1800"
+      MAX_SESSIONS: "64"
+    volumes:
+      # 宿主 cgroup v2 整棵层级只读挂载到 /host/sys/fs/cgroup。
+      - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
+      # 宿主 PID 命名空间的 proc，使 /docs 中填写的 PID 即宿主 PID。
+      - /proc:/host/proc:ro
+    restart: unless-stopped
+    networks:
+      - cgdoctor-net
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      start_period: 3s
+      retries: 10
+
+  # 一次性样例演示容器：在宿主 cgroup v2 上真实创建演示组、制造限流、
+  # 重建同名组，并通过 compose 网络调用 cgroup-doctor 的 API 做断言。
+  # 仅在 `--profile demo` 时启动，不影响常规 `up`。
+  demo-lab:
+    image: cgroup-doctor:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cgroup-doctor-demo-lab
+    profiles: ["demo"]
+    depends_on:
+      cgroup-doctor:
+        condition: service_healthy
+    privileged: true
+    # 共享宿主 PID 命名空间，burn_cpu 的 PID 直接就是 /docs 要填的宿主 PID。
+    pid: host
+    cgroupns: host
+    user: "0:0"
+    environment:
+      API_BASE: http://cgroup-doctor:8000
+      # lab 容器内把宿主 cgroup v2 以 rw 绑定到 /sys/fs/cgroup。
+      CGROUP_ROOT: /sys/fs/cgroup
+      PROC_ROOT: /proc
+      DEMO_PREFIX: cgdoctor-demo
+      DEMO_INTERVAL: "8"
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    command: ["python", "demo/lab_scenario.py"]
+    networks:
+      - cgdoctor-net
+
+networks:
+  cgdoctor-net:
+    driver: bridge
